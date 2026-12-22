@@ -31,9 +31,9 @@ def _robust_read(path: Path, expect_cols=None, convert_cols=None):
         return pd.DataFrame(columns=expect_cols or [])
     df = pd.read_csv(path)
 
-    if "click" in str(path):
+    if path.name == "click.csv":
         # Preserve the raw room-enter timestamp in milliseconds for live-age analysis.
-        df["enter_ts_ms"] = df["timestamp"].copy()
+        df["enter_ts_ms"] = pd.to_numeric(df["timestamp"], errors="coerce").fillna(0).astype(np.int64)
 
     if convert_cols:
         for col in convert_cols:
@@ -75,7 +75,7 @@ def preprocess(in_dir: Path, out_csv: Path, mappings_json: Path, long_view_s: in
 
     room_raw = room_raw.drop_duplicates(subset=["live_id", "start_timestamp", "end_timestamp"])
 
-    user = user_raw.copy()
+    user = user_raw.drop(columns=["fans_num"], errors="ignore")
     user_cols = {}
     for c in user.columns:
         if c != "user_id":
@@ -105,8 +105,6 @@ def preprocess(in_dir: Path, out_csv: Path, mappings_json: Path, long_view_s: in
     room = room_raw.drop(columns=["streamer_id"])
 
     df = click.merge(room, on="live_id", how="left")
-    df = df.merge(user, on="user_id", how="left")
-    df = df.merge(streamer, on="streamer_id", how="left")
 
     for col in ["timestamp", "end_timestamp"]:
         if col in df.columns:
@@ -118,13 +116,17 @@ def preprocess(in_dir: Path, out_csv: Path, mappings_json: Path, long_view_s: in
     remaining_s = np.maximum(0, df["end_timestamp"] - df["timestamp"]).astype(np.int64)
     df["duration_sec"] = remaining_s
     df["play_time_truncate"] = np.clip(df["watch_live_time"], 0, remaining_s).astype(np.int64)
-    df["PCR"] = df["play_time_truncate"] / df["duration_sec"]
+    pair = ["user_id", "live_id"]
+    df["play_time_truncate"] = df.groupby(pair, sort=False)["play_time_truncate"].transform("sum")
+    df = df.sort_values(["user_id", "enter_ts_ms", "live_id"], kind="mergesort").drop_duplicates(pair)
+    df = df.merge(user, on="user_id", how="left")
+    df = df.merge(streamer, on="streamer_id", how="left")
+    df["PCR"] = df["play_time_truncate"] / df["duration_sec"].clip(lower=1)
     assert np.all(np.isfinite(df["PCR"].values))
 
     df["enter_ts"] = df["timestamp"]
-    df["leave_ts"] = np.minimum(df["timestamp"] + df["watch_live_time"], df["end_timestamp"])
+    df["leave_ts"] = np.minimum(df["enter_ts"] + df["play_time_truncate"], df["end_timestamp"])
 
-    df = df.sort_values(["user_id", "timestamp"], kind="mergesort").reset_index(drop=True)
     prev_leave = df.groupby("user_id")["leave_ts"].shift(1)
     df["gap_from_prev_leave"] = df["enter_ts"] - prev_leave
     new_session_flag = (
@@ -161,7 +163,6 @@ def preprocess(in_dir: Path, out_csv: Path, mappings_json: Path, long_view_s: in
         "user_country",
         "user_device_brand",
         "user_device_price",
-        "user_fans_num",
         "user_follow_num",
         "user_accu_watch_live_cnt",
         "user_accu_watch_live_duration",

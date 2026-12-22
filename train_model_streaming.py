@@ -1,7 +1,9 @@
 import argparse
+import hashlib
 import json
 import time
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from typing import List, Tuple, Union
 
 import numpy as np
@@ -40,6 +42,9 @@ from utils.metric_utils import (
 )
 from utils.data_utils import TensorFrame, build_tensor_frame, get_window_bounds, iter_tensor_batches
 from model.window_utils import build_three_window_thresholds
+
+
+DIRECT_MODELS = {"ORM5_STREAM", "ORM30_STREAM", "ORM90_STREAM"}
 
 
 def calc_field_dims(df: pd.DataFrame, fe_cols: List[str]) -> List[int]:
@@ -222,16 +227,9 @@ def update_memory_bank(
 
 def resolve_first_window_metric_id(model: torch.nn.Module, model_name: str, metric_window_ids_col: Union[str, None], df: pd.DataFrame) -> int:
     first_window_id = int(getattr(model, "metric_first_window_id", getattr(model, "first_window_id", 300)))
-    if model_name in {"ORM5_STREAM", "ORM30_STREAM", "ORM90_STREAM"}:
-        if metric_window_ids_col is not None:
-            unique_window_ids = sorted(pd.unique(df[metric_window_ids_col].dropna()).astype(np.int64).tolist())
-            if len(unique_window_ids) == 1:
-                first_window_id = int(unique_window_ids[0])
-            elif first_window_id not in unique_window_ids:
-                raise ValueError(
-                    f"{model_name} 期望 first_window_id={first_window_id}, "
-                    f"但数据流窗口为 {unique_window_ids}"
-                )
+    if model_name in DIRECT_MODELS:
+        if metric_window_ids_col is None or not df[metric_window_ids_col].eq(first_window_id).all():
+            raise ValueError(f"{model_name} 需要 {first_window_id} 秒单窗口数据流")
     return first_window_id
 
 
@@ -265,6 +263,143 @@ def split_pretrain_online_by_t1(df: pd.DataFrame, t1: str, send_ts_col: str) -> 
     return pre_df, online_df, t1_ts
 
 
+def feature_columns(args):
+    fe_cols = parse_list(args.fe_cols)
+    if args.dat_name == "KuaiLive" and {"fans_num", "user_fans_num"}.intersection(fe_cols):
+        raise ValueError("KuaiLive 不再使用 fans_num 特征")
+    if args.use_window_id:
+        fe_cols.append(f"{args.window_id_col}_enc")
+    if args.use_full_features == 1 and args.dat_name == "KuaiLive":
+        fe_cols = fe_cols + [
+            "live_type", "live_content_category", "user_device_brand", "streamer_device_brand", "user_country",
+            "user_age", "user_gender", "user_device_price", "user_follow_num",
+            "user_accu_watch_live_cnt", "user_accu_watch_live_duration", "user_is_live_streamer", "user_is_photo_author",
+            "streamer_gender", "streamer_age", "streamer_country", "streamer_device_price",
+            "streamer_live_operation_tag", "streamer_fans_user_num", "streamer_fans_group_fans_num",
+            "streamer_follow_user_num", "streamer_accu_live_cnt", "streamer_accu_live_duration",
+            "streamer_accu_play_cnt", "streamer_accu_play_duration",
+        ]
+    elif args.use_full_features == 1:
+        print(f"[WARN] {args.dat_name} does not define KuaiLive full feature columns; use base fe_cols only.")
+    return fe_cols
+
+
+def read_stream(args, fe_cols, pretrain_only=False):
+    required = [args.label_col, args.send_ts_col, args.user_col, "live_id", args.start_ts_col, args.enter_ts_ms_col]
+    usecols = None
+    if pretrain_only or args.model_name in DIRECT_MODELS:
+        usecols = set(fe_cols) | set(required) | {args.window_id_col}
+        if not pretrain_only and args.enable_user_stratified_eval:
+            usecols.update([args.user_watch_cnt_col, args.user_watch_dur_col])
+        if args.use_window_id:
+            usecols.discard(f"{args.window_id_col}_enc")
+    df = pd.read_csv(args.input_csv, usecols=usecols)
+    print(f"[OK] read csv: {args.input_csv} successfully")
+    for col in required:
+        if col not in df.columns:
+            raise ValueError(f"输入数据缺少列: {col}")
+    df[args.send_ts_col] = pd.to_numeric(df[args.send_ts_col], errors="coerce").fillna(0).astype(np.int64)
+    df[args.label_col] = pd.to_numeric(df[args.label_col], errors="coerce").fillna(0).astype(np.float32)
+
+    if args.use_window_id:
+        if args.window_id_col not in df.columns:
+            raise ValueError(f"输入数据缺少窗口列: {args.window_id_col}")
+        if args.model_name in DIRECT_MODELS:
+            codes = {w: i for i, w in enumerate(args.main_windows, 1)}
+            df[f"{args.window_id_col}_enc"] = df[args.window_id_col].map(codes)
+        else:
+            encode_window_id(df, args.window_id_col)
+    for c in fe_cols:
+        if c not in df.columns:
+            raise ValueError(f"输入数据缺少特征列: {c}")
+    if not df[args.send_ts_col].is_monotonic_increasing:
+        df = df.sort_values(args.send_ts_col, kind="mergesort", ignore_index=True)
+    window_metric_ids_col = None
+    if args.window_id_col in df.columns:
+        window_metric_ids_col = "__window_id_sec_metric__"
+        valid_window_ids = (
+            args.short_long_windows
+            if args.model_name in {"ORM2W_30S_3600S", "ORM2W_30S_3600S_DELAYED3"}
+            else args.main_windows
+        )
+        df[window_metric_ids_col] = normalize_window_ids_to_seconds(
+            df[args.window_id_col],
+            args.model_name,
+            valid_window_ids=valid_window_ids,
+        )
+        if (df[window_metric_ids_col] == 0).any():
+            bad = df[df[window_metric_ids_col] == 0][args.window_id_col].unique()
+            raise ValueError(f"未知的窗口取值: {bad}")
+    field_dims = calc_field_dims(df, fe_cols)
+    if args.use_window_id and args.model_name in DIRECT_MODELS:
+        field_dims[fe_cols.index(f"{args.window_id_col}_enc")] = len(args.main_windows) + 1
+    return df, field_dims, window_metric_ids_col
+
+
+def pretrain(args, model, optimizer, pre_frame, device):
+    for ep in range(args.pretrain_epochs):
+        t0 = time.time()
+        loss = train_one_pass(
+            model,
+            optimizer,
+            pre_frame,
+            args.batch_size,
+            device,
+            True,
+            is_pretrain=True,
+        )
+        print(f"[PRETRAIN] epoch={ep} loss={loss:.6f} time={time.time()-t0:.2f}s")
+
+
+def load_ms3m_pretrain(args, dataset_config, fe_cols, device):
+    ms3m = argparse.Namespace(**vars(args))
+    ms3m.model_name = "ORM3W"
+    ms3m.input_csv = Path(args.input_csv).with_name(dataset_config.model_input_files["ORM3W"])
+    if not ms3m.input_csv.is_file():
+        raise FileNotFoundError(f"MS3M 预训练需要 {ms3m.input_csv}，请先运行 split_multi_window.py")
+    stat = ms3m.input_csv.stat()
+    config = {
+        "source": (str(ms3m.input_csv.resolve()), stat.st_size, stat.st_mtime_ns),
+        "dataset": args.dat_name, "windows": args.main_windows, "backbone": args.backbone,
+        "features": fe_cols, "window_feature": args.use_window_id,
+        "columns": (args.send_ts_col, args.label_col, args.window_id_col),
+        "embed": args.embed_dim, "hidden": args.hidden_dim, "seed": args.randseed,
+        "t1": args.t1, "epochs": args.pretrain_epochs, "batch": args.batch_size,
+        "lr": args.lr, "weight_decay": args.weight_decay,
+    }
+    key = hashlib.sha256(json.dumps(config, sort_keys=True).encode()).hexdigest()[:20]
+    path = Path("checkpoints") / args.dat_name / f"MS3M_{args.backbone}_{key}.pt"
+    if not path.exists():
+        df, field_dims, window_col = read_stream(ms3m, fe_cols, pretrain_only=True)
+        counts = df[window_col].value_counts()
+        if set(counts.index) != set(args.main_windows) or counts.nunique() != 1:
+            raise ValueError("MS3M 预训练需要完整的三窗口数据流")
+        pre_df, online_df, t1_ts = split_pretrain_online_by_t1(df, args.t1, args.send_ts_col)
+        del df, online_df
+        pre_counts = {w: int((pre_df[window_col] == w).sum()) for w in args.main_windows}
+        if args.pretrain_epochs < 1 or not all(pre_counts.values()):
+            raise ValueError("Direct 需要至少一轮 MS3M 预训练，且三个窗口在 t1 前均应有样本")
+        frame = build_tensor_frame(pre_df, fe_cols, args.label_col, window_ids_col=window_col)
+        del pre_df
+        model = build_model(ms3m, field_dims).to(device)
+        optimizer = Adam(model.parameters(), lr=args.lr, weight_decay=args.weight_decay)
+        pretrain(ms3m, model, optimizer, frame, device)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with TemporaryDirectory(dir=path.parent) as tmp:
+            tmp_path = Path(tmp) / path.name
+            torch.save({
+                "model_state_dict": model.state_dict(), "optimizer_state_dict": optimizer.state_dict(),
+                "rng_state": torch.get_rng_state(), "config": config,
+                "field_dims": field_dims, "fe_cols": fe_cols, "t1_ts": t1_ts,
+                "pre_counts": pre_counts, "stream_size": int(counts.iloc[0]),
+            }, tmp_path)
+            tmp_path.replace(path)
+        print(f"[PRETRAIN] saved MS3M checkpoint: {path}")
+        del frame, model, optimizer
+    print(f"[PRETRAIN] loading MS3M checkpoint: {path}")
+    return torch.load(path, map_location="cpu", weights_only=True)
+
+
 def run_streaming(args: argparse.Namespace) -> None:
     setup_seed(args.randseed)
     dataset_config = get_dataset_config(args.dat_name)
@@ -287,38 +422,12 @@ def run_streaming(args: argparse.Namespace) -> None:
         job_name += f"_backbone{args.backbone}"
     print(f"[OK] job_name: {job_name}")
 
-    df = pd.read_csv(args.input_csv)
-    print(f"[OK] read csv: {args.input_csv} successfully")
-    required = [args.label_col, args.send_ts_col, args.user_col, "live_id", args.start_ts_col, args.enter_ts_ms_col]
-    for col in required:
-        if col not in df.columns:
-            raise ValueError(f"输入数据缺少列: {col}")
-    df[args.send_ts_col] = pd.to_numeric(df[args.send_ts_col], errors="coerce").fillna(0).astype(np.int64)
-    df[args.label_col] = pd.to_numeric(df[args.label_col], errors="coerce").fillna(0).astype(np.float32)
-
-    fe_cols = parse_list(args.fe_cols)
-    if args.use_window_id:
-        if args.window_id_col not in df.columns:
-            raise ValueError(f"输入数据缺少窗口列: {args.window_id_col}")
-        fe_cols = fe_cols + [encode_window_id(df, args.window_id_col)]
-    if args.use_full_features == 1 and args.dat_name == "KuaiLive":
-        fe_cols = fe_cols + [
-            "live_type", "live_content_category", "user_device_brand", "streamer_device_brand", "user_country",
-            "user_age", "user_gender", "user_device_price", "user_fans_num", "user_follow_num",
-            "user_accu_watch_live_cnt", "user_accu_watch_live_duration", "user_is_live_streamer", "user_is_photo_author",
-            "streamer_gender", "streamer_age", "streamer_country", "streamer_device_price",
-            "streamer_live_operation_tag", "streamer_fans_user_num", "streamer_fans_group_fans_num",
-            "streamer_follow_user_num", "streamer_accu_live_cnt", "streamer_accu_live_duration",
-            "streamer_accu_play_cnt", "streamer_accu_play_duration",
-        ]
-    elif args.use_full_features == 1:
-        print(f"[WARN] {args.dat_name} does not define KuaiLive full feature columns; use base fe_cols only.")
-    for c in fe_cols:
-        if c not in df.columns:
-            raise ValueError(f"输入数据缺少特征列: {c}")
+    fe_cols = feature_columns(args)
     print(f"fe_cols: {fe_cols}")
-
-    df = df.sort_values(args.send_ts_col, kind="mergesort").reset_index(drop=True)
+    checkpoint = None
+    if args.model_name in DIRECT_MODELS:
+        checkpoint = load_ms3m_pretrain(args, dataset_config, fe_cols, device)
+    df, field_dims, window_metric_ids_col = read_stream(args, fe_cols)
     t2_s = parse_duration_to_seconds(args.t2)
     t3_s = parse_duration_to_seconds(args.t3)
     user_stratification_payload = None
@@ -340,43 +449,42 @@ def run_streaming(args: argparse.Namespace) -> None:
             # num_bins=args.user_stratify_bins,
         )
 
-    field_dims = calc_field_dims(df, fe_cols)
     model = build_model(args, field_dims).to(device)
     print(model)
     optimizer = Adam(model.parameters(), lr=args.lr, weight_decay=args.weight_decay)
-
-    window_ids_col = None
-    window_metric_ids_col = None
-    if args.window_id_col in df.columns:
-        window_metric_ids_col = "__window_id_sec_metric__"
-        valid_window_ids = (
-            args.short_long_windows
-            if args.model_name in {"ORM2W_30S_3600S", "ORM2W_30S_3600S_DELAYED3"}
-            else args.main_windows
-        )
-        df[window_metric_ids_col] = normalize_window_ids_to_seconds(
-            df[args.window_id_col],
-            args.model_name,
-            valid_window_ids=valid_window_ids,
-        )
-        if (df[window_metric_ids_col] == 0).any():
-            bad = df[df[window_metric_ids_col] == 0][args.window_id_col].unique()
-            raise ValueError(f"未知的窗口取值: {bad}")
-    if getattr(model, "requires_window_id", False):
-        window_ids_col = window_metric_ids_col
+    window_ids_col = window_metric_ids_col if getattr(model, "requires_window_id", False) else None
     first_window_metric_id = resolve_first_window_metric_id(model, args.model_name, window_metric_ids_col, df)
     print(f"[OK] first_window_metric_id: {first_window_metric_id}")
 
-    pre_df, online_df, t1_ts = split_pretrain_online_by_t1(df, args.t1, args.send_ts_col)
     include_keys = bool(getattr(model, "requires_keys", False))
-    pre_frame = build_tensor_frame(
-        pre_df,
-        fe_cols,
-        args.label_col,
-        window_ids_col=window_ids_col,
-        include_keys=include_keys,
-        user_col=args.user_col,
-    )
+    if checkpoint is not None:
+        if field_dims != checkpoint["field_dims"] or fe_cols != checkpoint["fe_cols"]:
+            raise ValueError("单流与 MS3M 的特征编码不一致，请从同一份预处理结果生成数据流")
+        t1_ts = checkpoint["t1_ts"]
+        start = checkpoint["pre_counts"][first_window_metric_id]
+        first_at_cutoff = df[args.send_ts_col].searchsorted(t1_ts, side="left")
+        first_after_cutoff = df[args.send_ts_col].searchsorted(t1_ts, side="right")
+        if len(df) != checkpoint["stream_size"] or not first_at_cutoff <= start <= first_after_cutoff:
+            raise ValueError("单流与 MS3M 数据流的样本数或预训练边界不一致")
+        model.load_state_dict(checkpoint["model_state_dict"])
+        optimizer.load_state_dict(checkpoint["optimizer_state_dict"])
+        torch.set_rng_state(checkpoint["rng_state"])
+        pretrain_sample_count = sum(checkpoint["pre_counts"].values())
+        del checkpoint
+        pre_frame = None
+        online_df = df.iloc[start:]
+    else:
+        pre_df, online_df, t1_ts = split_pretrain_online_by_t1(df, args.t1, args.send_ts_col)
+        pre_frame = build_tensor_frame(
+            pre_df,
+            fe_cols,
+            args.label_col,
+            window_ids_col=window_ids_col,
+            include_keys=include_keys,
+            user_col=args.user_col,
+        )
+        pretrain_sample_count = len(pre_df)
+        del pre_df
     online_frame = build_tensor_frame(
         online_df,
         fe_cols,
@@ -389,12 +497,10 @@ def run_streaming(args: argparse.Namespace) -> None:
         enter_ts_ms_col=args.enter_ts_ms_col,
         start_ts_col=args.start_ts_col,
     )
-    pretrain_sample_count = len(pre_df)
     online_sample_count = len(online_df)
     print(f"[OK] pretrain_samples: {pretrain_sample_count}")
     print(f"[OK] online_samples: {online_sample_count}")
-    del pre_df
-    del online_df
+    del df, online_df
     online_step = 0
     t3_eval_every_steps = max(1, int(args.t3_eval_every_steps))
     online_eval_time_total = 0.0
@@ -404,10 +510,11 @@ def run_streaming(args: argparse.Namespace) -> None:
 
     total_params = count_total_params(model)
     shared_params, head_params = count_shared_and_private_params(model)
-    profile_source = pre_frame if len(pre_frame) > 0 else online_frame
+    profile_source = pre_frame if pre_frame else online_frame
     profile_batch_size = min(args.batch_size, len(profile_source), 256) if len(profile_source) > 0 else 0
     profile_x = profile_source.x[:profile_batch_size] if profile_batch_size > 0 else torch.empty((0, len(fe_cols)), dtype=torch.long)
     flops_info = estimate_forward_flops(model, profile_x, device)
+    del profile_x, profile_source
     print(
         f"[PROFILE] total_params={total_params} shared_params={shared_params} "
         f"head_params={head_params} forward_flops={flops_info['forward_flops']} "
@@ -415,18 +522,9 @@ def run_streaming(args: argparse.Namespace) -> None:
         f"profile_batch_size={flops_info['profile_batch_size']}"
     )
 
-    for ep in range(args.pretrain_epochs):
-        t0 = time.time()
-        loss = train_one_pass(
-            model,
-            optimizer,
-            pre_frame,
-            args.batch_size,
-            device,
-            True,
-            is_pretrain=True,
-        )
-        print(f"[PRETRAIN] epoch={ep} loss={loss:.6f} time={time.time()-t0:.2f}s")
+    if pre_frame is not None:
+        pretrain(args, model, optimizer, pre_frame, device)
+    del pre_frame
 
     bank = MemoryBank()
     cvr_map = None
@@ -718,7 +816,7 @@ def main() -> None:
     parser.add_argument("--report_param_size", type=int, default=0)
     parser.add_argument("--align_weight", type=float, default=1.0)
     parser.add_argument("--fake_negative_weight", type=float, default=0.1)
-    parser.add_argument("--t1", type=str, default="20250515")
+    parser.add_argument("--t1", type=str, default=None)
     parser.add_argument("--t2", type=str, default="1h")
     parser.add_argument("--t3", type=str, default="4h")
     parser.add_argument("--t3_eval_every_steps", type=int, default=1)
@@ -730,6 +828,8 @@ def main() -> None:
     parser.add_argument("--use_cuda", type=int, default=1)
     args = parser.parse_args()
     dataset_config = get_dataset_config(args.dat_name)
+    if args.t1 is None:
+        args.t1 = "30%" if args.dat_name == "SegMM" else "20250515"
     if args.fe_cols is None:
         args.fe_cols = dataset_config.default_fe_cols
     if args.feature_mappings_json is None:

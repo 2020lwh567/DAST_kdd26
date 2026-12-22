@@ -57,18 +57,22 @@ def preprocess(input_csv: Path, out_csv: Path, mappings_json: Path, get_demo: in
         print(f"After: len(df) = {len(df)}")
 
     df["enter_ts_ms"] = pd.to_numeric(df["time_ms"], errors="coerce").fillna(0).astype(np.int64)
-    df["enter_ts"] = _ms_to_sec(df["time_ms"])
+    df["play_time_truncate"] = np.maximum(0, _ms_to_sec(df["playing_time"])).astype(np.int64)
+    pair = ["user_id", "photo_id"]
+    df["play_time_truncate"] = df.groupby(pair, sort=False)["play_time_truncate"].transform("sum")
+    df = df.sort_values(["user_id", "enter_ts_ms", "photo_id"], kind="mergesort")
+    df = df.drop_duplicates(pair, ignore_index=True)
+
+    df["enter_ts"] = _ms_to_sec(df["enter_ts_ms"])
     df["timestamp"] = df["enter_ts"]
     df["live_id"] = df["photo_id"]
     df["start_timestamp"] = df.groupby("photo_id")["enter_ts"].transform("min").astype(np.int64)
     df["duration_sec"] = np.maximum(1, _ms_to_sec(df["duration_ms"])).astype(np.int64)
-    df["play_time_truncate"] = np.maximum(0, _ms_to_sec(df["playing_time"])).astype(np.int64)
     df["PCR"] = df["play_time_truncate"] / df["duration_sec"]
     df["wtd_effective_view"] = pd.to_numeric(df["wtd_effective_view"], errors="coerce").fillna(0).astype(np.int64)
     df["date"] = (df["enter_ts"] // 86400).astype(np.int64)
     df["leave_ts"] = df["enter_ts"] + df["play_time_truncate"]
 
-    df = df.sort_values(["user_id", "enter_ts", "photo_id"], kind="mergesort").reset_index(drop=True)
     prev_leave = df.groupby("user_id")["leave_ts"].shift(1)
     df["gap_from_prev_leave"] = df["enter_ts"] - prev_leave
     new_session_flag = (
